@@ -1,0 +1,8 @@
+[
+  {
+    "name": "Mã hồ sơ",
+    "pattern": "(?:Mã hồ sơ|Reference):\\s*([A-Z0-9-]+)",
+    "page": 1,
+    "region": null
+  }
+]

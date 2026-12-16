@@ -1,0 +1,15 @@
+.venv/
+.python*
+.tools/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+/models/
+/data/
+/output/
+/temp/
+/logs/
+*.traineddata
