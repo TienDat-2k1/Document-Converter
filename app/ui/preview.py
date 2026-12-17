@@ -5,11 +5,14 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QPen, QPixmap
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView, QHBoxLayout, QPushButton, QStyle
 
+from app.ui.widgets import label, menu_button
+
 
 class Preview(QGraphicsView):
     clicked = Signal(float, float)
     region_selected = Signal(object)
     boundary_changed = Signal(str, int, float, float)
+    zoom_changed = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -48,12 +51,19 @@ class Preview(QGraphicsView):
     def fit(self):
         if not self.pixmap.isNull():
             self.fitInView(self.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+            self.report_zoom()
+
+    def report_zoom(self):
+        transform = self.transform()
+        scale = hypot(transform.m11(), transform.m12()) * self.viewport().devicePixelRatioF()
+        self.zoom_changed.emit(f"{round(scale * 100)}%")
 
     def zoom(self, multiplier):
         transform = self.transform()
         current = hypot(transform.m11(), transform.m12())
         if .03 <= current * multiplier <= 10:
             self.scale(multiplier, multiplier)
+            self.report_zoom()
 
     def _reset_scale(self):
         self.resetTransform()
@@ -70,6 +80,7 @@ class Preview(QGraphicsView):
             self.scale(available / width, available / width)
             self.centerOn(self.sceneRect().center())
             self.verticalScrollBar().setValue(self.verticalScrollBar().minimum())
+            self.report_zoom()
 
     def actual_size(self):
         if self.pixmap.isNull():
@@ -79,6 +90,7 @@ class Preview(QGraphicsView):
         ratio = 1 / self.viewport().devicePixelRatioF()
         self.scale(ratio, ratio)
         self.centerOn(center)
+        self.report_zoom()
 
     def rotate_view(self, degrees):
         if self.pixmap.isNull():
@@ -90,20 +102,29 @@ class Preview(QGraphicsView):
 
     def controls(self, translate):
         row = QHBoxLayout()
-        for label, description, action in [
+        level = label("—")
+        self.zoom_changed.connect(level.setText)
+        for symbol, description, action in [
             ("−", translate("Thu nhỏ", "Zoom out"), lambda: self.zoom(1 / 1.25)),
             ("+", translate("Phóng to", "Zoom in"), lambda: self.zoom(1.25)),
-            (translate("Vừa khung", "Fit page"), translate("Hiện cả trang", "Show the whole page"), self.fit),
-            (translate("Vừa ngang", "Fit width"), translate("Khớp chiều rộng", "Fit to viewport width"), self.fit_width),
-            ("100%", translate("Kích thước pixel gốc", "Actual pixel size"), self.actual_size),
-            ("↶", translate("Xoay góc nhìn trái", "Rotate view left"), lambda: self.rotate_view(-90)),
-            ("↷", translate("Xoay góc nhìn phải", "Rotate view right"), lambda: self.rotate_view(90)),
         ]:
-            button = QPushButton(label)
+            button = QPushButton(symbol)
+            button.setFixedWidth(30)
+            button.setAutoDefault(False)
             button.setToolTip(description)
             button.setAccessibleName(description)
             button.clicked.connect(action)
             row.addWidget(button)
+        row.insertWidget(1, level)
+        row.addWidget(menu_button(translate("Góc nhìn", "View"), [
+            (translate("Vừa trang", "Fit page"), self.fit),
+            (translate("Vừa chiều rộng", "Fit width"), self.fit_width),
+            (translate("Kích thước pixel gốc", "Actual pixel size"), self.actual_size),
+            (translate("Xoay góc nhìn trái", "Rotate view left"), lambda: self.rotate_view(-90)),
+            (translate("Xoay góc nhìn phải", "Rotate view right"), lambda: self.rotate_view(90)),
+        ]))
+        if not self.pixmap.isNull():
+            self.report_zoom()
         return row
 
     def wheelEvent(self, event):
@@ -125,6 +146,7 @@ class Preview(QGraphicsView):
             rect = self.highlight.rect()
             pad = max(6, min(rect.width(), rect.height()) * .4)
             self.fitInView(rect.adjusted(-pad, -pad, pad, pad), Qt.AspectRatioMode.KeepAspectRatio)
+            self.report_zoom()
 
     def table_edges(self, boxes, mode):
         if self.active_edge:

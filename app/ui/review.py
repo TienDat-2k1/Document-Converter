@@ -8,18 +8,19 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import QIODevice, QSaveFile, Qt
-from PySide6.QtGui import QColor, QTextCursor, QUndoCommand, QUndoStack
+from PySide6.QtGui import QColor, QKeySequence, QShortcut, QTextCursor, QUndoCommand, QUndoStack
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                QMessageBox,
                                QPlainTextEdit, QPushButton, QSplitter, QTabWidget,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from app.core.models import CellOrigin, Table, center_in
-from app.core.quality import cell_issues, cell_status, poor_table, safe_merges, suggestions
+from app.core.quality import accent_key, cell_issues, cell_status, poor_table, safe_merges, suggestions
 from app.core.table_edit import change_boundary, split_merged, update_bounds
 from app.engines.ocr import LOW_CONFIDENCE
 from app.ui.document_preview import REGION_LABELS
 from app.ui.preview import Preview
+from app.ui.widgets import FORMATS, RecognitionLanguage, label, menu_button
 
 
 class TableChange(QUndoCommand):
@@ -52,14 +53,21 @@ class Review(QDialog):
         super().__init__(parent)
         self.tr_ = lambda vi, en: vi if language == "vi" else en
         t = self.tr_
-        self.setWindowTitle(t("Kiểm tra kết quả OCR", "Review OCR results"))
-        self.resize(1120, 710)
+        self.setWindowTitle(t("Kiểm tra kết quả nhận dạng", "Review recognition results"))
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
+        available = self.screen().availableGeometry()
+        self.resize(min(1180, available.width() - 34), min(760, available.height() - 54))
         self.pages, self.index = pages, 0
         self.exporter = callback
         self.retry = retry
         self.retry_region = retry_region
         self.recognition = recognition
         self.dictionary = dictionary
+        self.spellings = {}
+        for entry in dictionary:
+            entry = entry.strip()
+            if entry:
+                self.spellings.setdefault(accent_key(entry), set()).add(entry)
         self.suggestion_cache = {}
         self.history = []
         self.record_history = False
@@ -88,15 +96,19 @@ class Review(QDialog):
         table_panel = QWidget()
         table_layout = QVBoxLayout(table_panel)
         self.tables = QComboBox()
+        self.tables.setAccessibleName(t("Bảng trên trang", "Table on page"))
         self.dividers = QComboBox()
-        for key, label in [
+        self.dividers.setAccessibleName(t("Cách thao tác đường biên", "Table boundary tool"))
+        self.dividers.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.dividers.setMinimumContentsLength(11)
+        for key, text in [
             ("", t("Đối chiếu ô", "Compare cell")),
             ("move", t("Kéo đường biên", "Drag a boundary")),
             ("insert-column", t("Thêm đường dọc", "Insert vertical line")),
             ("insert-row", t("Thêm đường ngang", "Insert horizontal line")),
             ("delete", t("Xóa đường phân chia", "Remove divider")),
         ]:
-            self.dividers.addItem(label, key)
+            self.dividers.addItem(text, key)
         self.dividers.currentIndexChanged.connect(self.update_edges)
         self.grid = QTableWidget()
         self.grid.itemChanged.connect(self.update_cell)
@@ -110,85 +122,124 @@ class Review(QDialog):
         table_layout.addWidget(self.grid)
         self.filter_reviews = QCheckBox(t("Chỉ hiện hàng cần đối chiếu", "Show rows that need review"))
         self.filter_reviews.toggled.connect(lambda _: self.load_table(self.tables.currentIndex()))
+        tools = QHBoxLayout()
+        tools.addWidget(menu_button(t("Sửa bảng", "Edit table"), [
+            (t("Thêm hàng", "Add row"), lambda: self.structure("row", True)),
+            (t("Xóa hàng", "Remove row"), lambda: self.structure("row", False)),
+            (t("Thêm cột", "Add column"), lambda: self.structure("column", True)),
+            (t("Xóa cột", "Remove column"), lambda: self.structure("column", False)),
+            (t("Gộp ô", "Merge cells"), self.merge),
+            (t("Tách ô", "Split cells"), self.split),
+        ]))
+        self.button(tools, t("Xác nhận ô đã chọn", "Verify selected cells"), self.verify_cells)
+        tools.addStretch()
+        table_layout.addLayout(tools)
         table_layout.addWidget(self.filter_reviews)
-        for definitions in [
-            [(t("+ Hàng", "+ Row"), lambda: self.structure("row", True)),
-             (t("− Hàng", "− Row"), lambda: self.structure("row", False)),
-             (t("+ Cột", "+ Column"), lambda: self.structure("column", True)),
-             (t("− Cột", "− Column"), lambda: self.structure("column", False))],
-            [(t("Gộp ô", "Merge cells"), self.merge), (t("Tách ô", "Split cells"), self.split),
-             (t("Xác nhận ô đã chọn", "Verify selected cells"), self.verify_cells)],
-        ]:
-            bar = QHBoxLayout()
-            for label, func in definitions:
-                self.button(bar, label, func)
-            table_layout.addLayout(bar)
         self.tabs.addTab(table_panel, t("Bảng", "Tables"))
+        from app.ui.word_preview import WordPreview
+        self.word_preview = WordPreview(t)
+        self.tabs.addTab(self.word_preview, t("Bố cục Word", "Word layout"))
+        self.tabs.setTabEnabled(2, all(p.region is None for p in pages))
         self.tabs.currentChanged.connect(lambda _: self.refresh_marker())
-        split = QSplitter()
-        split.addWidget(self.preview)
-        split.addWidget(self.tabs)
-        split.setSizes([560, 500])
+        self.comparison = QSplitter()
+        self.comparison.setChildrenCollapsible(False)
+        source_panel = QWidget()
+        source_layout = QVBoxLayout(source_panel)
+        source_layout.setContentsMargins(0, 0, 5, 0)
+        source_layout.addWidget(label(t("Ảnh đối chiếu", "Source comparison"), "section"))
+        self.comparison.addWidget(source_panel)
+        result_panel = QWidget()
+        result_layout = QVBoxLayout(result_panel)
+        result_layout.setContentsMargins(5, 0, 0, 0)
+        result_layout.addWidget(label(t("Kết quả nhận dạng", "Recognition results"), "section"))
+        result_layout.addWidget(self.tabs, 1)
+        self.comparison.addWidget(result_panel)
+        self.comparison.setSizes([550, 530])
         self.page_choice = QComboBox()
+        self.page_choice.setAccessibleName(t("Trang hoặc vùng đang kiểm tra", "Page or region under review"))
+        self.page_choice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.page_choice.setMinimumContentsLength(14)
         for page in pages:
-            label = t("Trang", "Page") + f" {page.number}"
+            text = t("Trang", "Page") + f" {page.number}"
             if page.region:
-                label += t(" · Vùng ", " · Region ") + f"{page.region_index} · {t(*REGION_LABELS[page.region.kind])}"
-            self.page_choice.addItem(label)
+                text += t(" · Vùng ", " · Region ") + f"{page.region_index} · {t(*REGION_LABELS[page.region.kind])}"
+            self.page_choice.addItem(text)
         self.page_choice.currentIndexChanged.connect(self.load_page)
         tools = QHBoxLayout()
-        tools.addWidget(self.page_choice)
+        tools.addWidget(self.page_choice, 1)
         self.original = QCheckBox(t("Vùng trước xử lý", "Region before preprocessing") if retry_region
-                                  else t("Ảnh gốc", "Original"))
+                                  else t("Ảnh trước xử lý", "Before preprocessing"))
         self.original.toggled.connect(self.load_preview)
-        for label, func in [
+        for text, func in [
             (t("Hoàn tác", "Undo"), lambda: self.history_step(False)),
             (t("Làm lại", "Redo"), lambda: self.history_step(True)),
-            (t("Tìm và thay", "Find and replace"), self.replace_text),
         ]:
-            self.button(tools, label, func)
-        tools.addStretch()
+            self.button(tools, text, func)
+        tools.addWidget(menu_button(t("Thao tác kiểm tra", "Review actions"), [
+            (t("Tìm và thay thế · Ctrl+H", "Find and replace · Ctrl+H"), self.replace_text),
+            (t("Lưu phiên kiểm tra…", "Save review session…"), self.save_session),
+            (t("Nạp phiên kiểm tra…", "Load review session…"), self.load_session),
+        ]))
+        QShortcut(QKeySequence("Ctrl+H"), self, activated=self.replace_text)
+        self.history_check = QCheckBox(t("Ghi lại chỉnh sửa", "Keep edit history"))
+        self.history_check.toggled.connect(self.set_history)
         self.formats = QComboBox()
-        self.formats.addItems(["DOCX", "XLSX", "CSV", "TXT"])
-        tools.addWidget(self.formats)
-        self.export_button = self.button(tools, t("Xuất kết quả", "Export"), self.export)
+        self.formats.setAccessibleName(t("Định dạng lưu kết quả", "Save format"))
+        for kind in ("docx", "xlsx", "csv", "txt"):
+            self.formats.addItem(t(*FORMATS[kind]), kind)
+        footer = QHBoxLayout()
+        footer.addWidget(self.history_check)
+        footer.addStretch()
+        footer.addWidget(self.formats)
+        self.export_button = self.button(footer, t("Lưu kết quả", "Save results"), self.export)
         self.export_button.setObjectName("primary")
+        self.export_button.setToolTip("Ctrl+Enter")
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.export_button.click)
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(13, 11, 13, 11)
         layout.addLayout(tools)
         view_tools = self.preview.controls(t)
-        view_tools.addWidget(self.original)
-        if show_source:
-            self.button(view_tools, t("Đối chiếu trang gốc", "Compare with source page"),
-                        lambda: show_source(self.page, self))
         view_tools.addStretch()
-        layout.addLayout(view_tools)
+        source_layout.addLayout(view_tools)
+        source_layout.addWidget(self.preview, 1)
+        image_options = QHBoxLayout()
+        image_options.addWidget(self.original)
+        image_options.addStretch()
+        if show_source:
+            self.button(image_options, t("Mở trang gốc", "Open source page"), lambda: show_source(self.page, self))
+        source_layout.addLayout(image_options)
         actions = QHBoxLayout()
-        self.button(actions, t("Lưu phiên kiểm tra", "Save review session"), self.save_session)
-        self.button(actions, t("Nạp phiên kiểm tra", "Load review session"), self.load_session)
-        self.history_check = QCheckBox(t("Lưu lịch sử chỉnh sửa", "Keep edit history"))
-        self.history_check.toggled.connect(self.set_history)
-        actions.addWidget(self.history_check)
         if retry:
             self.draw = QCheckBox(t("Kéo chọn vùng ảnh", "Draw an image region"))
             self.draw.toggled.connect(self.draw_selection)
             actions.addWidget(self.draw)
             self.retry_button = self.button(actions, t("Nhận dạng lại", "Re-OCR"), self.request_retry)
         if retry_region:
-            self.retry_region_button = self.button(actions, t("OCR lại vùng này", "Re-OCR this region"), self.request_region_retry)
+            self.retry_region_button = self.button(actions, t("Nhận dạng lại vùng", "Re-OCR this region"), self.request_region_retry)
         actions.addStretch()
-        layout.addLayout(actions)
-        layout.addWidget(split, 1)
-        layout.addWidget(QLabel(t("Khung vàng đánh dấu vùng cần kiểm tra. Ảnh OCR có thể đã được chỉnh hướng hoặc cắt.",
-                                  "Amber outlines flag areas for review. The OCR preview may be rotated or cropped.")))
+        source_layout.addLayout(actions)
+        source_layout.addWidget(label(t("Khung vàng đánh dấu vùng cần đối chiếu.",
+                                        "Amber outlines flag areas for review."), wrap=True))
+        layout.addWidget(self.comparison, 1)
         layout.addWidget(self.status)
+        layout.addLayout(footer)
         self.load_page(0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "comparison"):
+            orientation = Qt.Orientation.Horizontal if event.size().width() >= 750 else Qt.Orientation.Vertical
+            if self.comparison.orientation() != orientation:
+                self.comparison.setOrientation(orientation)
+                self.comparison.setSizes([1, 1])
 
     @staticmethod
     def button(bar, label, command):
         button = QPushButton(label)
+        button.setAutoDefault(False)
         button.clicked.connect(command)
         bar.addWidget(button)
         return button
@@ -227,6 +278,9 @@ class Review(QDialog):
         self.status.setText(self.tr_("Phần lớn ô cần đối chiếu. Kiểm tra hướng, đường biên và OCR lại vùng bảng.",
                                      "Most cells need review. Check orientation and dividers, then retry OCR.")
                             if any(poor_table(table) for table in self.page.tables) else "")
+        if "stamp_overlap_review" in self.page.warnings:
+            self.status.setText(self.tr_("Đã tách mực dấu. Đối chiếu chữ tại vùng giao với dấu trên ảnh gốc.",
+                                         "Seal ink separated. Check overlapping text against the original image."))
 
     def history_step(self, redo):
         editor = self.texts[self.index]
@@ -239,10 +293,12 @@ class Review(QDialog):
         dialog = QDialog(self)
         dialog.setWindowTitle(t("OCR lại vùng này", "Re-OCR this region"))
         form = QFormLayout(dialog)
-        language = QLineEdit(self.recognition.language)
+        language = RecognitionLanguage(t, self.recognition.language)
         dpi = QComboBox()
         for value in (200, 300, 400, 600):
             dpi.addItem(str(value), value)
+        dpi.setToolTip(t("Tăng DPI khi chữ trong vùng nhỏ hoặc mờ. DPI cao xử lý lâu hơn.",
+                         "Use a higher DPI for small or faint text. Higher DPI takes longer."))
         dpi.setCurrentIndex(2)
         form.addRow(t("Ngôn ngữ", "Language"), language)
         form.addRow("DPI", dpi)
@@ -324,6 +380,10 @@ class Review(QDialog):
 
     def refresh_marker(self):
         self.update_edges()
+        if self.tabs.currentIndex() == 2:
+            self.page.text = self.texts[self.index].toPlainText()
+            self.word_preview.load(self.page)
+            return
         if self.tabs.currentIndex() == 0:
             self.mark_line()
         else:
@@ -338,8 +398,19 @@ class Review(QDialog):
         box = lines[block] if block < len(lines) else None
         self.preview.mark(self.norm(box))
         alternative = self.page.alternatives.get(box)
+        hints = []
         if alternative:
-            self.status.setText(self.tr_("Cách đọc khác · ", "Alternative OCR · ") + alternative)
+            hints.append(self.tr_("Cách đọc khác · ", "Alternative OCR · ") + alternative)
+        if box and self.spellings:
+            for word in self.page.spans:
+                if word.confidence is None or word.confidence >= LOW_CONFIDENCE or not center_in(word.box, box):
+                    continue
+                choices = sorted(s for s in self.spellings.get(accent_key(word.text), ())
+                                 if s.casefold() != word.text.casefold())
+                if choices:
+                    hints.append(word.text + " → " + ", ".join(choices[:3]))
+        if hasattr(self, "status"):
+            self.status.setText("  ·  ".join(hints))
 
     def mark_cell(self, row, col, *_):
         index = self.tables.currentIndex()
@@ -489,10 +560,25 @@ class Review(QDialog):
 
     def request_retry(self):
         t = self.tr_
+        if self.tabs.currentIndex() == 2:
+            index = self.word_preview.choices.currentIndex()
+            if index < 0:
+                return
+            kind, number, _, _ = self.word_preview.entries[index]
+            if kind == "table":
+                self.tabs.setCurrentIndex(1)
+                self.tables.setCurrentIndex(number)
+                self.grid.setCurrentCell(0, 0)
+            elif kind == "line":
+                self.tabs.setCurrentIndex(0)
+                editor = self.texts[self.index]
+                editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(number)))
+            else:
+                return
         table_index = self.tables.currentIndex() if self.tabs.currentIndex() == 1 else -1
         form = QFormLayout()
         dialog = QDialog(self)
-        dialog.setWindowTitle(t("Nhận dạng lại bằng Tesseract", "Re-OCR with Tesseract"))
+        dialog.setWindowTitle(t("Nhận dạng lại nội dung đã chọn", "Recognize selected content again"))
         dialog.setLayout(form)
         scope = QComboBox()
         choices = ([("cells", t("Các ô đã chọn", "Selected cells")), ("row", t("Hàng", "Row")),
@@ -503,11 +589,13 @@ class Review(QDialog):
         for key, label in choices:
             scope.addItem(label, key)
         form.addRow(t("Phạm vi", "Scope"), scope)
-        language = QLineEdit(self.recognition.language)
+        language = RecognitionLanguage(t, self.recognition.language)
         form.addRow(t("Ngôn ngữ", "Language"), language)
         dpi = QComboBox()
         for value in (200, 300, 400, 600):
             dpi.addItem(str(value), value)
+        dpi.setToolTip(t("Tăng DPI khi chữ trong vùng nhỏ hoặc mờ. DPI cao xử lý lâu hơn.",
+                         "Use a higher DPI for small or faint text. Higher DPI takes longer."))
         dpi.setCurrentIndex(2)
         form.addRow("DPI", dpi)
         method = QComboBox()
@@ -572,9 +660,11 @@ class Review(QDialog):
         compare.setTextFormat(Qt.TextFormat.PlainText)
         compare.setText(t("Áp dụng kết quả nhận dạng lại vào vùng đã chọn?", "Apply the new OCR to the selected regions?"))
         compare.setDetailedText("\n\n".join(f"{key}\n{before[key]}\n→ {value}" for key, value in values.items()))
-        compare.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        compare.setDefaultButton(QMessageBox.StandardButton.No)
-        if compare.exec() != QMessageBox.StandardButton.Yes:
+        apply = compare.addButton(t("Áp dụng", "Apply"), QMessageBox.ButtonRole.AcceptRole)
+        cancel = compare.addButton(t("Hủy", "Cancel"), QMessageBox.ButtonRole.RejectRole)
+        compare.setDefaultButton(cancel)
+        compare.exec()
+        if compare.clickedButton() is not apply:
             return
         if table_index >= 0:
             old = self.pages[page_index].tables[table_index]
@@ -607,7 +697,8 @@ class Review(QDialog):
                     "merges": table.merges, "uncertain": list(table.uncertain), "verified": list(table.verified),
                     "warnings": [[*key, sorted(value)] for key, value in table.warnings.items()]}
         state = {"version": 1, "source_stamp": self.source_stamp,
-                 "pages": [{"text": editor.toPlainText(), "tables": [serialize(t) for t in page.tables]}
+                 "pages": [{"text": editor.toPlainText(), "word_edits": page.word_edits,
+                            "tables": [serialize(t) for t in page.tables]}
                            for page, editor in zip(self.pages, self.texts)],
                  "history_enabled": self.record_history,
                  "history": self.history if self.record_history else []}
@@ -654,8 +745,15 @@ class Review(QDialog):
                         raise ValueError
                     if table.cells and any("boundary_changed" in codes for codes in table.warnings.values()):
                         update_bounds(table)
+                    table.word_styles = original.word_styles.copy()
+                    table.word_fills = original.word_fills.copy()
                     tables.append(table)
-                restored.append((before["text"], tables))
+                edits = before.get("word_edits", {})
+                if not isinstance(edits, dict) or any(not isinstance(v, dict) or
+                        any(not isinstance(n,(int,float)) or not 0 <= n <= 3000 for n in v.values())
+                        or v.get("align",0) not in range(4) for v in edits.values()):
+                    raise ValueError
+                restored.append((before["text"], tables, edits))
         except (OSError, ValueError, TypeError, KeyError, IndexError):
             self.status.setText(self.tr_("Phiên không hợp lệ hoặc thuộc lần nhận dạng khác.",
                                          "Invalid session or a different recognition result."))
@@ -663,7 +761,8 @@ class Review(QDialog):
         self.restoring = True
         try:
             self.undo_stack.clear()
-            for page, editor, (text, tables) in zip(self.pages, self.texts, restored):
+            for page, editor, (text, tables, edits) in zip(self.pages, self.texts, restored):
+                page.word_edits = edits
                 page.tables = tables
                 editor.setPlainText(text)
             self.history_check.setChecked(state.get("history_enabled") is True)
@@ -772,4 +871,4 @@ class Review(QDialog):
     def export(self):
         for page, editor in zip(self.pages, self.texts):
             page.text = editor.toPlainText()
-        self.exporter(deepcopy(self.pages), self.formats.currentText().lower(), self)
+        self.exporter(deepcopy(self.pages), self.formats.currentData(), self)

@@ -9,13 +9,14 @@ import weakref
 from PySide6.QtCore import (QAbstractListModel, QIODevice, QModelIndex, QObject, QRunnable, QSaveFile,
                             QSize, QThreadPool, QTimer, Qt, Signal, Slot)
 from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut, QTransform, QUndoCommand, QUndoStack
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QInputDialog,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QInputDialog,
                                QLabel, QListView, QListWidget, QPushButton, QSpinBox, QSplitter,
                                QVBoxLayout, QWidget)
 
 from app.core.models import DocumentError, PageRegions, REGION_KINDS, Region, page_numbers
 from app.services.preview import PreviewSource, TILE
 from app.ui.document_view import DocumentView
+from app.ui.widgets import label, localized_error, menu_button
 
 REGION_LABELS = {"text": ("Văn bản", "Text"), "table": ("Bảng biểu", "Table"),
                  "image": ("Hình ảnh", "Image"), "ignore": ("Bỏ qua", "Ignore")}
@@ -130,14 +131,18 @@ class LayoutChange(QUndoCommand):
 
 class DocumentPreview(QDialog):
     def __init__(self, path, password, translate, parent=None, *, layouts=(), region_mode=False,
-                 editable=True, initial_page=1, focus_region=-1):
+                 editable=True, initial_page=1, focus_region=-1, embedded=False):
         super().__init__(parent)
         self.t = t = translate
+        self.embedded = embedded
         self.source = PreviewSource(Path(path), password)
         self.setWindowTitle(f"{t('Xem trước tài liệu', 'Document preview')} · {Path(path).name}")
-        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
-        available = self.screen().availableGeometry()
-        self.resize(min(1240, available.width() - 36), min(840, available.height() - 60))
+        if embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
+        else:
+            self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
+            available = self.screen().availableGeometry()
+            self.resize(min(1240, available.width() - 32), min(840, available.height() - 54))
         self.layouts = {layout.number: layout for layout in layouts}
         self.cache = RasterCache(CACHE_BYTES)
         self.count = self.number = 0
@@ -166,45 +171,55 @@ class DocumentPreview(QDialog):
         self.view.region_changed.connect(self.change_region)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(*((0, 0, 0, 0) if embedded else (12, 10, 12, 10)))
+        root.setSpacing(7)
         row = QHBoxLayout()
-        self.previous = self.button(row, "‹", lambda: self.go(self.number - 1), t("Trang trước", "Previous page"))
-        self.next = self.button(row, "›", lambda: self.go(self.number + 1), t("Trang sau", "Next page"))
+        if not embedded:
+            thumbnails = self.button(row, t("Trang thu nhỏ", "Thumbnails"),
+                                     lambda checked: (self.thumbnails.setVisible(checked), self.schedule()))
+            thumbnails.setCheckable(True)
+            thumbnails.setChecked(True)
+        self.previous = self.button(row, "‹", lambda: self.go(self.number - 1), t("Trang trước · Ctrl+PgUp", "Previous page · Ctrl+PgUp"))
         for shortcut, delta in (("Ctrl+PgUp", -1), ("Ctrl+PgDown", 1)):
-            QShortcut(QKeySequence(shortcut), self, activated=lambda step=delta: self.go(self.number + step))
-        row.addWidget(QLabel(t("Trang", "Page")))
+            key = QShortcut(QKeySequence(shortcut), self, activated=lambda step=delta: self.go(self.number + step))
+            key.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.page_input = QSpinBox()
+        self.page_input.setAccessibleName(t("Số trang", "Page number"))
         self.page_input.setKeyboardTracking(False)
         self.page_input.setRange(1, 1)
         self.page_input.valueChanged.connect(self.go)
         line = self.page_input.lineEdit()
         line.returnPressed.connect(self.page_input.interpretText)
         row.addWidget(self.page_input)
-        self.total = QLabel(" / …")
+        self.total = label("/ …")
         row.addWidget(self.total)
+        self.next = self.button(row, "›", lambda: self.go(self.number + 1), t("Trang sau · Ctrl+PgDown", "Next page · Ctrl+PgDown"))
+        self.previous.setEnabled(False)
+        self.next.setEnabled(False)
         row.addStretch()
-        self.button(row, "↶", lambda: self.rotate(-90), t("Xoay trái", "Rotate left"))
-        self.button(row, "↷", lambda: self.rotate(90), t("Xoay phải", "Rotate right"))
         self.rotations = {}
-        self.rotation_label = QLabel("0°")
-        row.addWidget(self.rotation_label)
+        self.rotation_label = label("0°")
+        self.zoom_label = label("—")
+        self.button(row, "−", lambda: self.view.zoom(.8), t("Thu nhỏ", "Zoom out"))
+        row.addWidget(self.zoom_label)
+        self.button(row, "+", lambda: self.view.zoom(1.25), t("Phóng to", "Zoom in"))
+        view_actions = [
+            (t("Vừa trang", "Fit page"), lambda: self.view.set_fit("page")),
+            (t("Vừa chiều rộng", "Fit width"), lambda: self.view.set_fit("width")),
+            (t("Kích thước thực", "Actual size"), lambda: self.view.set_fit("actual")),
+            (t("Xoay trái 90°", "Rotate left 90°"), lambda: self.rotate(-90)),
+            (t("Xoay phải 90°", "Rotate right 90°"), lambda: self.rotate(90)),
+        ]
+        if not embedded:
+            view_actions.append((t("Toàn màn hình · F11", "Full screen · F11"), self.toggle_fullscreen))
+            QShortcut(QKeySequence("F11"), self, activated=self.toggle_fullscreen)
+        row.addWidget(menu_button(t("Góc nhìn", "View"), view_actions))
+        if not embedded:
+            row.addWidget(self.rotation_label)
         root.addLayout(row)
-        zoom = QHBoxLayout()
-        for label, action, description in (
-            ("−", lambda: self.view.zoom(.8), t("Thu nhỏ", "Zoom out")),
-            ("+", lambda: self.view.zoom(1.25), t("Phóng to", "Zoom in")),
-            (t("Vừa trang", "Fit page"), lambda: self.view.set_fit("page"), ""),
-            (t("Vừa chiều rộng", "Fit width"), lambda: self.view.set_fit("width"), ""),
-            (t("Kích thước thực", "Actual size"), lambda: self.view.set_fit("actual"), ""),
-            (t("Toàn màn hình", "Full screen"), self.toggle_fullscreen, "F11"),
-        ):
-            self.button(zoom, label, action, description)
-        self.zoom_label = QLabel()
-        zoom.addWidget(self.zoom_label)
-        zoom.addStretch()
-        root.addLayout(zoom)
-        QShortcut(QKeySequence("F11"), self, activated=self.toggle_fullscreen)
         split = QSplitter()
         split.addWidget(self.thumbnails)
+        self.thumbnails.setVisible(not embedded)
         split.addWidget(self.view)
         self.thumbnails.setMinimumWidth(136)
         self.thumbnails.setMaximumWidth(225)
@@ -219,18 +234,25 @@ class DocumentPreview(QDialog):
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
+        self.status.hide()
         root.addWidget(self.status)
+        self.status.setText(t("Đang mở tài liệu…", "Opening document…"))
+        self.status.show()
+        self.region_count = label("", "summary")
         footer = QHBoxLayout()
-        footer.addWidget(QLabel(t("Ctrl + lăn để zoom · Kéo bằng nút giữa để di chuyển",
-                                  "Ctrl + wheel to zoom · Drag with middle button to pan")))
+        if editable:
+            footer.addWidget(self.region_count)
+        elif not embedded:
+            footer.addWidget(label(t("Ctrl + lăn chuột để thu phóng", "Ctrl + wheel to zoom")))
         footer.addStretch()
         if editable:
             self.button(footer, t("Hủy", "Cancel"), self.reject)
-            apply = self.button(footer, t("Áp dụng", "Apply"), self.apply)
+            apply = self.button(footer, t("Áp dụng vùng", "Apply regions"), self.apply)
             apply.setObjectName("primary")
-        else:
+        elif not embedded:
             self.button(footer, t("Đóng", "Close"), self.reject)
-        root.addLayout(footer)
+        if not embedded:
+            root.addLayout(footer)
         self.finished.connect(self.shutdown)
         self.schedule()
 
@@ -238,6 +260,8 @@ class DocumentPreview(QDialog):
     def button(layout, label, handler, tooltip=""):
         button = QPushButton(label)
         button.setAutoDefault(False)
+        if len(label) == 1:
+            button.setFixedWidth(30)
         button.setToolTip(tooltip)
         button.setAccessibleName(tooltip or label)
         button.clicked.connect(handler)
@@ -247,28 +271,44 @@ class DocumentPreview(QDialog):
     def region_panel(self, enabled):
         t = self.t
         panel = QWidget()
-        panel.setMinimumWidth(215)
+        panel.setMinimumWidth(208)
         layout = QVBoxLayout(panel)
+        layout.setContentsMargins(7, 0, 0, 0)
+        layout.addWidget(label(t("Vùng nhận dạng", "Recognition regions"), "section"))
+        modes = QHBoxLayout()
+        pan = self.button(modes, t("Di chuyển", "Pan"), lambda: None, t(
+            "Kéo trang để di chuyển", "Drag the page to pan"))
+        self.draw = self.button(modes, t("Chọn vùng", "Select regions"), lambda: None, t(
+            "Kéo để tạo hoặc chỉnh vùng trên trang", "Drag to create or edit a region on the page"))
+        group = QButtonGroup(panel)
+        for button in (pan, self.draw):
+            button.setCheckable(True)
+            button.setObjectName("mode")
+            group.addButton(button)
+        (self.draw if enabled else pan).setChecked(True)
+        self.draw.toggled.connect(self.set_editing)
+        layout.addLayout(modes)
         self.enabled = QCheckBox(t("Chỉ xử lý vùng đã chọn", "Process selected regions only"))
+        self.enabled.setToolTip(t("Khi bật, chỉ xuất các vùng văn bản, bảng hoặc hình ảnh đã đánh dấu.",
+                                  "When enabled, export only marked text, table or image regions."))
         self.enabled.setChecked(enabled)
         layout.addWidget(self.enabled)
-        self.draw = QCheckBox(t("Vẽ / sửa vùng", "Draw / edit regions"))
-        self.draw.setChecked(enabled)
-        self.draw.toggled.connect(self.set_editing)
-        layout.addWidget(self.draw)
         self.view.set_editing(enabled)
         self.kind = QComboBox()
         for kind in REGION_KINDS:
             self.kind.addItem(t(*REGION_LABELS[kind]), kind)
+        self.kind.setAccessibleName(t("Loại vùng", "Region type"))
         self.kind.currentIndexChanged.connect(self.change_kind)
         layout.addWidget(self.kind)
         self.region_list = QListWidget()
+        self.region_list.setAccessibleName(t("Vùng trên trang hiện tại", "Regions on the current page"))
         self.region_list.currentRowChanged.connect(self.select_region)
         layout.addWidget(self.region_list, 1)
         self.button(layout, t("Thêm vùng", "Add region"), self.begin_new_region)
         row = QHBoxLayout()
         self.redraw = self.button(row, t("Vẽ lại", "Redraw"), self.begin_redraw)
         self.remove = self.button(row, t("Xóa vùng", "Delete"), self.delete_region)
+        self.remove.setObjectName("danger")
         layout.addLayout(row)
         row = QHBoxLayout()
         undo = self.button(row, t("Hoàn tác", "Undo"), self.stack.undo)
@@ -284,13 +324,13 @@ class DocumentPreview(QDialog):
         for widget in (self.region_list, self.view):
             shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), widget, activated=self.delete_region)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self.button(layout, t("Xóa vùng trên trang", "Clear page regions"), self.clear_page_regions)
-        self.button(layout, t("Xóa tất cả vùng", "Clear all regions"), self.clear_regions)
-        self.button(layout, t("Sao chép sang các trang…", "Copy to pages…"), self.copy_regions)
-        row = QHBoxLayout()
-        self.button(row, t("Lưu mẫu", "Save template"), self.save_template)
-        self.button(row, t("Nạp mẫu", "Load template"), self.load_template)
-        layout.addLayout(row)
+        layout.addWidget(menu_button(t("Thao tác với vùng", "Region actions"), [
+            (t("Sao chép sang các trang…", "Copy to pages…"), self.copy_regions),
+            (t("Lưu mẫu vùng…", "Save region template…"), self.save_template),
+            (t("Nạp mẫu vùng…", "Load region template…"), self.load_template),
+            (t("Xóa vùng trên trang", "Clear page regions"), self.clear_page_regions),
+            (t("Xóa tất cả vùng", "Clear all regions"), self.clear_regions),
+        ]))
         return panel
 
     def schedule(self, *_):
@@ -332,6 +372,8 @@ class DocumentPreview(QDialog):
         if missing:
             self.request("tile", self.number, missing[0][2], [key[-2:] for key in missing[:8]])
             return
+        if self.thumbnails.isHidden():
+            return
         first = self.thumbnails.verticalScrollBar().value() // 125
         visible = ceil(self.thumbnails.viewport().height() / 125) + 2
         candidates = dict.fromkeys([self.number, *range(first + 1, min(self.count, first + visible) + 1)])
@@ -350,7 +392,7 @@ class DocumentPreview(QDialog):
             keys = [("tile", number, scale, *tile) for tile in tiles] if tiles else [(mode, number)]
             self.errors.update(dict.fromkeys(keys, error))
             if number in (0, self.number) and mode != "thumb":
-                self.status.setText(error)
+                self.status.setText(localized_error(error, self.t))
         elif mode == "count":
             self.count = result
             self.thumb_model.set_count(result)
@@ -398,8 +440,9 @@ class DocumentPreview(QDialog):
         self.previous.setEnabled(number > 1)
         self.next.setEnabled(number < self.count)
         self.rotation_label.setText(f"{self.angle(number)}°")
-        self.status.setText(self.errors.get(("base", number), "") if self.cache.get(("base", number))
-                            or ("base", number) in self.errors else self.t("Đang render trang…", "Rendering page…"))
+        error = self.errors.get(("base", number))
+        self.status.setText(localized_error(error, self.t) if error else "" if self.cache.get(("base", number))
+                            else self.t("Đang hiển thị trang…", "Rendering page…"))
         self.refresh_regions()
         self.schedule()
 
@@ -430,6 +473,9 @@ class DocumentPreview(QDialog):
             self.showFullScreen()
 
     def keyPressEvent(self, event):
+        if self.embedded and event.key() == Qt.Key.Key_Escape:
+            event.ignore()
+            return
         if event.key() == Qt.Key.Key_Escape and self.isFullScreen():
             self.toggle_fullscreen()
             return
@@ -446,6 +492,9 @@ class DocumentPreview(QDialog):
     def refresh_regions(self):
         regions = self.current_layout().regions
         if self.region_list is not None:
+            total = sum(len(page.regions) for page in self.layouts.values())
+            self.region_count.setText(self.t(f"{len(regions)} vùng trên trang · {total} vùng tổng cộng",
+                                             f"{len(regions)} regions on page · {total} total"))
             self.region_list.blockSignals(True)
             self.region_list.clear()
             for index, region in enumerate(regions, 1):

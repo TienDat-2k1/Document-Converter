@@ -4,12 +4,14 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 from statistics import mean, median
 import re
+import unicodedata
 
+import cv2
 import numpy as np
 from PIL import Image, ImageOps, ImageFilter
 
 from app.core.models import CellOrigin, Options, Table, center_in
-from app.core.quality import amount_string, cell_issues, column_type, field_kind, numeric_identifier, parsed_date
+from app.core.quality import amount_string, cell_issues, column_type, field_kind, header_key, numeric_identifier, parsed_date
 from app.engines.form_grid import FormGrid, quarter_turn
 from app.engines.image import prepare, text_ink
 from app.engines.ocr import LOW_CONFIDENCE
@@ -305,11 +307,65 @@ def _retry_vertical_glyph(words, crop, engine, language, dpi, checkpoint, trace,
     return [replace(w, text=votes[0]) if w is bar else w for w in words]
 
 
-def recognize_cells(engine, image, grid, rules, options, dpi, checkpoint, debug=None):
+def _restore_cell_ink(source, clean):
+    """Recover isolated glyphs erased by a rule mask, within this cell only."""
+    original = np.asarray(source)
+    pixels = np.asarray(clean)
+    lost = (original < 170) & (pixels >= 230)
+    if not lost.any():
+        return None
+    height, width = pixels.shape
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(original < 175))
+    restore = np.zeros(count, dtype=bool)
+    for i, (x, y, w, h, area) in enumerate(stats[1:], 1):
+        # Rules or neighboring ink that enter the cell are attached to its edge.
+        if (x == 0 or y == 0 or x + w == width or y + h == height or area < 5
+                or w >= 14 * h or h >= 14 * w):
+            continue
+        component = labels[y:y + h, x:x + w] == i
+        restore[i] = np.count_nonzero(component & lost[y:y + h, x:x + w]) >= max(3, area * .045)
+    return Image.fromarray(np.where(restore[labels], original, pixels)) if restore.any() else None
+
+
+def _retry_local_cell(engine, cell, language, dpi, checkpoint, *, numeric, multiline, alternate):
+    """Check a questionable cell with independent, padded readings."""
+    passes = {}
+    readings = {}
+    if numeric:
+        modes = ((.75, 7, language), (1.4, 7, language), (1.0, 7, "vie"))
+    elif multiline:
+        modes = ((1.0, 6, "vie"), (1.4, 6, language))
+    else:
+        modes = ((1.4, 7, "vie"), (.75, 7, language))
+    for i, (factor, psm, lang) in enumerate(modes, 1):
+        checkpoint()
+        size = tuple(max(1, round(n * factor)) for n in cell.size)
+        scaled = cell.resize(size, Image.Resampling.LANCZOS)
+        words = region_ocr(engine, scaled, (0, 0, *size), lang, dpi, "original", psm, numeric=numeric)
+        scale = tuple(n / m for n, m in zip(cell.size, size))
+        words = [replace(word, box=tuple(v * scale[j % 2] for j, v in enumerate(word.box))) for word in words]
+        passes[f"local_{i}"] = (scaled, words)
+        value = _reading(words)
+        if value and (not numeric or value.isdecimal()):
+            if value == alternate or value in readings:
+                return max((words, readings.get(value, [])), key=lambda result: _score(result, "")), passes
+            readings[value] = words
+    return [], passes
+
+
+def _without_accents(value):
+    return "".join(c for c in unicodedata.normalize("NFD", value) if not unicodedata.combining(c))
+
+
+def recognize_cells(engine, image, grid, rules, options, dpi, checkpoint, debug=None, *,
+                    word_layout=False, aligned_source=None):
     """OCR on a fixed geometry. No OCR token can create a row or a column."""
     table = make_grid(grid.columns, grid.rows, [])
     median_gap = min(median(np.diff(grid.rows)), median(np.diff(grid.columns)))
-    grid_merges(table, grid.columns, grid.rows, *rules, margin=max(2, round(median_gap * .09)))
+    margin = max(2, round(median_gap * .09))
+    if word_layout:
+        margin = max(margin, min(18, round(min(np.diff(grid.columns).min(), np.diff(grid.rows).min())*.24)))
+    grid_merges(table, grid.columns, grid.rows, *rules, margin=margin)
     crops = []
     for key, (x0, y0, x1, y1) in table.cells.items():
         inset = 1 if min(x1 - x0, y1 - y0) > 8 else 0
@@ -323,6 +379,21 @@ def recognize_cells(engine, image, grid, rules, options, dpi, checkpoint, debug=
         table.rows[r][c] = _reading(primary[r, c])
     headers = table.rows[0]
     patterns = _dominant_patterns(table)
+    local_vietnamese = aligned_source is not None and "vie" in options.language.split("+")
+    restored = {}
+    if local_vietnamese:
+        source = aligned_source.convert("L")
+        for key, box in table.cells.items():
+            repaired = _restore_cell_ink(source.crop(box), image.crop(box))
+            if repaired is not None:
+                restored[key] = repaired
+    recovered = _packed(engine, restored.items(), options.language, dpi, checkpoint)
+    numeric_columns = set()
+    for c in range(len(headers)):
+        values = [row[c] for row in table.rows[1:] if row[c]]
+        if (header_key(headers[c]) in {"stt", "so thu tu"} or
+                len(values) >= 4 and sum(value.isdecimal() for value in values) >= .85 * len(values)):
+            numeric_columns.add(c)
     vietnamese = {}
     if "vie" in options.language.split("+") and options.language != "vie":
         identity = [(key, crop) for key, crop in populated
@@ -343,12 +414,15 @@ def recognize_cells(engine, image, grid, rules, options, dpi, checkpoint, debug=
     blocks = {}
     extra_passes = {}
     digits = {}
-    for key, crop in populated:
+    local_images = {}
+    for key, crop in crops:
+        if key not in primary and key not in restored:
+            continue
         r, c = key
         header = headers[c] if r else ""
         kind = column_type(header)
         candidates = [_without_edge_rules(words, crop) for words in
-                      (vietnamese.get(key, []), primary[key], alternatives.get(key, []))]
+                      (vietnamese.get(key, []), primary.get(key, []), alternatives.get(key, []))]
         pattern = patterns.get(c) if r else None
         best, disputed = _choose_cell(candidates, header, pattern)
         value = _reading(best)
@@ -420,6 +494,34 @@ def recognize_cells(engine, image, grid, rules, options, dpi, checkpoint, debug=
                     disputed = False
                 elif reading and value != reading:
                     disputed = True
+        if local_vietnamese:
+            repaired = restored.get(key)
+            alternate = _reading(recovered[key])
+            numeric = (r > 0 and kind == "text" and c in numeric_columns
+                       and re.fullmatch(r"\S{1,4}", value) and not value.isdecimal()
+                       and hasattr(engine, "recognize_region"))
+            weak = (best and any((word.confidence or 0) < LOW_CONFIDENCE for word in best)
+                    and (disputed or value != _reading(alternatives.get(key, []))))
+            if (repaired is not None and alternate != value) or numeric or weak:
+                cell = repaired if repaired is not None else crop
+                local, passes = _retry_local_cell(engine, cell, options.language, dpi, checkpoint,
+                                                 numeric=numeric, multiline="\n" in value or "\n" in alternate,
+                                                 alternate="" if numeric else alternate)
+                if debug:
+                    for name, (surface, words) in passes.items():
+                        local_images.setdefault(name, {})[key] = surface
+                        extra_passes.setdefault(name, {})[key] = words
+                reading = _reading(local)
+                if reading and reading != value:
+                    typed = kind in {"date", "amount"} or numeric_identifier(header)
+                    score, previous = _score(local, header), _score(best, header)
+                    accent_only = _without_accents(reading) == _without_accents(value)
+                    stronger = score >= previous + 4 or (accent_only and score >= previous)
+                    if (not typed or _valid_field(reading, header)) and score >= 75 and (
+                            repaired is not None or numeric or stronger):
+                        best, value, disputed = local, reading, False
+                    else:
+                        disputed = True
         table.rows[r][c] = value
         if not value:
             if text_ink(crop) >= 1:
@@ -427,7 +529,7 @@ def recognize_cells(engine, image, grid, rules, options, dpi, checkpoint, debug=
             continue
         if disputed:
             table.warnings.setdefault(key, set()).add("ocr_alternative_disagrees")
-        if "|" in value or re.search(r"[—_~]{3,}", value):
+        if "|" in value or re.search(r"[—–_~=\-]{3,}", value):
             table.warnings.setdefault(key, set()).add("possible_rule")
         if pattern and kind in {"identifier", "phone"} and _pattern(value) != pattern:
             table.warnings.setdefault(key, set()).add("identifier_pattern")
@@ -437,5 +539,6 @@ def recognize_cells(engine, image, grid, rules, options, dpi, checkpoint, debug=
     if debug:
         debug.readings(table.cells, crops, {"original": raw, "vie": vietnamese, "retry": alternatives,
                                            "block": blocks, "numeric": digits,
-                                           **extra_passes})
+                                           "restored": recovered, **extra_passes},
+                       variants={"preprocess": dict(retries), "restored": restored, **local_images})
     return table

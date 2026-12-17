@@ -165,6 +165,11 @@ def suggestions(header: str, value: str, dictionary: list[str]) -> list[str]:
     return []
 
 
+def accent_key(text: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFD", text.casefold().replace("đ", "d"))
+                   if not unicodedata.combining(ch))
+
+
 class OutputFiles(list[Path]):
     """Published paths with the quality status available to the caller."""
 

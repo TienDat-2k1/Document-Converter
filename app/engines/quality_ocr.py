@@ -52,9 +52,9 @@ def recognize_page(engine, image: Image.Image, options: Options, dpi: int, psm: 
     return words, warnings
 
 
-def retry_lines(engine, image: Image.Image, words: list[Span], options: Options, dpi: int):
+def retry_lines(engine, image: Image.Image, words: list[Span], options: Options, dpi: int, *, word_review=False):
     """Expose alternative readings without editing primary OCR prose."""
-    if options.preset not in DETAILED or not getattr(engine, "executable", None):
+    if (not word_review and options.preset not in DETAILED) or not getattr(engine, "executable", None):
         return set(), {}
     lines = span_lines(words)
     candidates = sorted((i for i, line in enumerate(lines) if confidence(line) < LOW_CONFIDENCE),
@@ -68,6 +68,13 @@ def retry_lines(engine, image: Image.Image, words: list[Span], options: Options,
         area = x0 - padding, y0 - padding, x1 + padding, y1 + padding
         alternatives = [region_ocr(engine, image, area, options.language, dpi, method, 7)
                         for method in ("contrast", "threshold")]
+        if word_review and "vie" in options.language.split("+"):
+            alternatives.append(region_ocr(engine, image, area, "vie", dpi, "original", 7))
+            # A suggestion must be supported by distinct reads of the source.
+            alternatives = [candidate for candidate in alternatives if candidate and
+                            sum(cell_text(candidate) == cell_text(other) for other in alternatives) >= 2]
+            if not alternatives:
+                continue
         candidate = max(alternatives, key=confidence)
         before, after = cell_text(original), cell_text(candidate)
         if after and after != before:

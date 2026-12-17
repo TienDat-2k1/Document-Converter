@@ -18,10 +18,12 @@ pdf_access = RLock()
 @contextmanager
 def open_pdf(path: Path, password: str = ""):
     with pdf_access, pdf.open(path) as document:
-        if not document.is_pdf or not document.page_count:
+        if not document.is_pdf:
             raise DocumentError("The source is not a PDF with pages.")
         if document.needs_pass and not document.authenticate(password):
             raise DocumentError("Enter the correct PDF password.")
+        if not document.page_count:
+            raise DocumentError("The source is not a PDF with pages.")
         yield document
 
 

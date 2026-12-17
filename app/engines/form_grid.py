@@ -136,7 +136,7 @@ def _intersection(horizontal, vertical):
     return x, horizontal.at(x)
 
 
-def align_form_grid(image: Image.Image) -> tuple[Image.Image, FormGrid | None]:
+def align_form_grid(image: Image.Image, *, check_edges=False) -> tuple[Image.Image, FormGrid | None]:
     """Rectify a well-supported form grid while retaining the margins and annotations."""
     thumb = image.convert("L")
     thumb.thumbnail((1650, 1650), Image.Resampling.LANCZOS)
@@ -168,6 +168,22 @@ def align_form_grid(image: Image.Image) -> tuple[Image.Image, FormGrid | None]:
         vertical = [b for b in vertical if sum(crosses(a, b) for a in horizontal) >= 4]
     if min(len(horizontal), len(vertical)) < 5 or len(horizontal) * len(vertical) > 600:
         return image, None
+    if check_edges:
+        # A scanner-bed edge may cross the extrapolated rows while lying beyond their ink.
+        for side in (0, -1):
+            while len(vertical) > 3:
+                outer, inner = vertical[side], vertical[1 if side == 0 else -2]
+                support = []
+                for row in horizontal:
+                    left, right = sorted((_intersection(row, outer)[0], _intersection(row, inner)[0]))
+                    xs = np.arange(max(0, int(left)+2), min(w, int(right)-2))
+                    if xs.size:
+                        ys = np.rint(row.at(xs)).astype(int)
+                        support.append(np.mean(np.any([horizontal_ink[np.clip(ys+d,0,h-1),xs]
+                                                       for d in range(-3,4)], axis=0)))
+                if not support or np.median(support) >= .25:
+                    break
+                vertical.pop(side)
     coverage = sum(crosses(a, b) for a in horizontal for b in vertical) / (len(horizontal) * len(vertical))
     if coverage < .85:
         return image, None

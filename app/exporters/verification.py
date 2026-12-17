@@ -70,11 +70,14 @@ def verify_excel(path, expected, *, picture_count=0):
 def word_signature(document):
     body = document.element.body
     digest = hashlib.sha256()
+    tags = {qn("w:"+name) for name in (
+        "t", "tbl", "tr", "tc", "sectPr", "pgSz", "br", "gridSpan", "vMerge",
+        "framePr", "tblpPr", "pgMar", "gridCol", "tcW", "trHeight", "shd", "jc",
+        "spacing", "ind", "rFonts", "sz", "b", "i", "u")}
+    tags.add(qn("wp:extent"))
     for node in body:
         values = [(element.tag, element.text or "", tuple(sorted(element.attrib.items())))
-                  for element in node.iter() if element.tag in {qn("w:t"), qn("w:tbl"), qn("w:tr"), qn("w:tc"),
-                                                                  qn("w:sectPr"), qn("w:pgSz"), qn("w:br"),
-                                                                  qn("w:gridSpan"), qn("w:vMerge"), qn("wp:extent")}]
+                  for element in node.iter() if element.tag in tags]
         digest.update(repr((node.tag, values)).encode("utf-8"))
     return digest.digest()
 
@@ -85,3 +88,24 @@ def verify_word(path, expected):
             raise DocumentError("The generated DOCX archive failed checksum verification.")
     if word_signature(Document(path)) != expected:
         raise DocumentError("DOCX verification found a change in text, tables, images or page sections.")
+
+
+def verify_word_grid(table, source):
+    """Check native DOCX cells against the recognized grid, including merge continuations."""
+    from app.core.quality import safe_merges
+    width = max(map(len,source.rows))
+    if len(table.columns) != width or len(table.rows) != len(source.rows):
+        raise DocumentError("DOCX grid dimensions differ from the recognized table.")
+    expected = {}
+    for r,c,bottom,right in safe_merges(source):
+        for row in range(r,bottom+1):
+            expected[row,c] = (right-c+1, None if bottom == r else "restart" if row == r else "continue")
+    for r,row in enumerate(table.rows):
+        column = 0
+        for cell in row._tr.tc_lst:
+            span, merge = expected.get((r,column),(1,None))
+            if cell.grid_span != span or cell.vMerge != merge:
+                raise DocumentError("DOCX cell merge differs from the recognized table.")
+            column += span
+        if column != width:
+            raise DocumentError("DOCX row does not cover the recognized columns.")

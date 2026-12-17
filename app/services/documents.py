@@ -313,10 +313,13 @@ class Documents:
                     self.progress(index, len(boxes))
         return {key: result for key, result in results.items() if result.strip()}
 
-    def _raster_page(self, image, options, number, size, review, layout, tables, *, render_dpi=None):
+    def _raster_page(self, image, options, number, size, review, layout, tables, *, render_dpi=None, word_layout=False,
+                     stamp_preview=False):
         preset_dpi, psm = PRESETS.get(options.preset, (options.dpi, options.psm))
         dpi = render_dpi or preset_dpi
         original = image
+        stamp_pictures = []
+        manual = dict(options.stamp_regions).get(number) if word_layout else None
         debug = PipelineDebug(options.debug_directory, number) if options.debug_directory else None
         if debug:
             debug.source(image, options, dpi)
@@ -329,7 +332,7 @@ class Documents:
         if tables and options.table_strategy != "text" and getattr(self.ocr, "executable", None):
             geometry = Options(crop=options.crop, perspective=options.perspective, deskew=False)
             surface = prepare(image, geometry) if options.crop or options.perspective else image
-            aligned, grid = align_form_grid(surface)
+            aligned, grid = align_form_grid(surface, check_edges=True) if word_layout else align_form_grid(surface)
             if grid is None and options.recover_tables:
                 grid = axis_grid(surface)
                 if grid is None and surface.width > surface.height:
@@ -347,24 +350,41 @@ class Documents:
                 elif options.auto_rotate and options.scan_rotation is None and not options.perspective:
                     image, grid = orient_form(self.ocr, image, grid, options.language, dpi,
                                              lambda: check_stop(self.stop))
-                if not options.recover_tables:
+                if not options.recover_tables and not word_layout:
                     image = prepare(image, replace(options, crop=None, perspective=(), deskew=False))
         if not grid:
             if options.auto_rotate and options.scan_rotation is None and not options.crop and not options.perspective:
                 image = self.ocr.orient(image, dpi)
-            image = prepare(image, options)
+            filters = replace(options, denoise=False, binarize=False, contrast=False, shadow=False) if word_layout else options
+            image = prepare(image, filters)
             if options.scan_rotation:
                 image = quarter_turn(image, options.scan_rotation)
+        unmasked = image
+        if stamp_preview:
+            return Page(number, size, "", [], [], preview=_preview_png(image, REVIEW_EDGE))
+        if word_layout and (options.stamp_mode == "auto" or manual and options.stamp_mode == "manual"):
+            from app.engines.word_scan import mask_stamps
+            image, stamp_pictures = mask_stamps(image, manual if options.stamp_mode == "manual" else None)
         aligned_preview = image
+        if word_layout and grid and not options.recover_tables:
+            image = prepare(image, replace(options, crop=None, perspective=(), deskew=False))
         recovered = None
         if grid and options.recover_tables:
             if (image.width > image.height) != (size[0] > size[1]) and not options.region_mode and not options.crop:
                 size = size[::-1]
-            clean, horizontal, vertical = separate_rules(image, grid)
+            if word_layout:
+                from app.engines.word_scan import word_rules
+                grid, clean, horizontal, vertical = word_rules(image, grid)
+            else:
+                clean, horizontal, vertical = separate_rules(image, grid)
             if debug:
                 debug.surface(image, clean, (horizontal, vertical))
             recovered = recognize_cells(self.ocr, clean, grid, (horizontal, vertical), options, dpi,
-                                        lambda: check_stop(self.stop), debug)
+                                        lambda: check_stop(self.stop), debug, word_layout=word_layout,
+                                        aligned_source=image)
+            if word_layout:
+                from app.engines.word_scan import scan_cell_styles
+                scan_cell_styles(recovered, clean, size[1])
             del horizontal, vertical
             # Isolate the surrounding prose. Cell OCR already covers this frame.
             image = clean.copy()
@@ -396,11 +416,25 @@ class Documents:
         else:
             retry_cells(self.ocr, image, found, options, dpi)
         prose = without_tables(spans, found)
-        disagreements, proposals = retry_lines(self.ocr, image, prose, options, dpi)
+        if word_layout:
+            from app.engines.word_source import split_columns
+            spans = split_columns(spans, image.width)
+            prose = without_tables(spans, found)
+        disagreements, proposals = retry_lines(self.ocr, image, prose, options, dpi, word_review=word_layout)
         page = _page(number, size, spans, found, _preview_png(aligned_preview, REVIEW_EDGE) if review else b"",
                      _thumbnail(original, 2400) if layout else b"", coordinates=image.size)
         page.alternatives = proposals
         page.source_kind = "scan"
+        if stamp_pictures:
+            page.warnings.add("stamp_overlap_review")
+            for box, art in stamp_pictures:
+                box = tuple(value * image.size[i%2] / aligned_preview.size[i%2] for i,value in enumerate(box))
+                for table in found:
+                    for key, cell in table.cells.items():
+                        if (pdf.Rect(cell) & pdf.Rect(box)).get_area() > .01*pdf.Rect(cell).get_area():
+                            table.warnings.setdefault(key,set()).add("stamp_overlap_review")
+                if options.keep_stamps:
+                    page.pictures.append((box,art))
         page.warnings.update(warnings | disagreements)
         if review:
             page.ocr_source = png(clean if grid and options.recover_tables else aligned_preview.convert("L"))
@@ -410,12 +444,12 @@ class Documents:
         if not spans and not any(any(row) for table in found for row in table.rows):
             page.warnings.add("text_missing" if text_ink(image) >= 3 else "blank_or_graphic")
         if review and aligned_preview is not original:
-            page.original_preview = _preview_png(original, REVIEW_EDGE)
+            page.original_preview = _preview_png(unmasked if stamp_pictures else original, REVIEW_EDGE)
         if debug:
             debug.result(aligned_preview, page)
         return page
 
-    def _mixed_regions(self, page, spans, tables, crop, options, dpi, detect_tables):
+    def _mixed_regions(self, page, spans, tables, crop, options, dpi, detect_tables, *, word_layout=False):
         scope = (crop or page.rect) & page.rect
         if scope.is_empty:
             return spans, tables, set(), False
@@ -430,6 +464,11 @@ class Documents:
             regions.append(box)
             check_stop(self.stop)
             image = render_clip(page, box, dpi)
+            if word_layout and options.stamp_mode == "auto":
+                from app.engines.word_scan import mask_stamps
+                image, seals = mask_stamps(image)
+                if seals:
+                    warnings.add("stamp_overlap_review")
             local = replace(options, crop=None, perspective=(), auto_rotate=False, deskew=False)
             image = prepare(image, local)
             words, issues = recognize_page(self.ocr, image, local, dpi, PRESETS.get(options.preset, (options.dpi, options.psm))[1])
@@ -455,7 +494,8 @@ class Documents:
             min(word.box[1] for word in group), min(word.box[0] for word in group)))
         return [word for group in combined for word in group], tables, warnings, bool(regions)
 
-    def analyze(self, source: Path, options: Options, *, review=False, layout=False, tables=True, pictures=False):
+    def analyze(self, source: Path, options: Options, *, review=False, layout=False, tables=True, pictures=False, word_layout=False,
+                stamp_preview=False):
         """Yield pages with coordinates in the preview's declared coordinate space."""
         if options.region_mode:
             yield from self.analyze_regions(source, options, review=review)
@@ -494,15 +534,19 @@ class Documents:
                                 scan_dpi = target_dpi
                                 image = render(page, scan_dpi)
                         result = self._raster_page(image, page_options, index + 1, size,
-                                                   review, layout, tables, render_dpi=scan_dpi)
+                                                   review, layout, tables, render_dpi=scan_dpi, word_layout=word_layout,
+                                                   stamp_preview=stamp_preview)
                         if review and scan_dpi < 240:
                             result.original_preview = _pdf_preview(page, 240, REVIEW_EDGE)
                         if damaged:
                             result.warnings.add("damaged_native_layer")
                     else:
+                        if stamp_preview:
+                            raise DocumentError("This page has a native text layer. Select Force OCR to mask a scanned seal.")
                         if clip is not None:
                             spans = [span for span in spans if center_in(span.box, tuple(clip))]
-                        spans, found, warnings, mixed = self._mixed_regions(page, spans, found, clip, page_options, dpi, tables)
+                        spans, found, warnings, mixed = self._mixed_regions(page, spans, found, clip, page_options, dpi, tables,
+                                                                         word_layout=word_layout)
                         preview = _pdf_preview(page, 240, REVIEW_EDGE) if review else b""
                         page_art = _thumbnail(render(page, min(200, dpi)), 2400) if layout else b""
                         graphics = _pdf_pictures(page) if pictures and not layout else []
@@ -519,6 +563,9 @@ class Documents:
                             remember_cells(table)
                         if pictures:
                             _style_lines(result, page)
+                        if word_layout:
+                            from app.engines.word_source import native_word_page
+                            native_word_page(result, page)
                         if options.debug_directory:
                             debug = PipelineDebug(options.debug_directory, result.number)
                             surface = render(page, min(300, dpi))
@@ -537,7 +584,8 @@ class Documents:
                 document.seek(index)
                 image = page_image(document)
                 size = (image.width * 72 / dpi, image.height * 72 / dpi)
-                yield self._raster_page(image, self._region_options(options, index + 1), index + 1, size, review, layout, tables)
+                yield self._raster_page(image, self._region_options(options, index + 1), index + 1, size, review, layout, tables,
+                                        word_layout=word_layout, stamp_preview=stamp_preview)
                 self.progress(done, len(indices))
 
     def analyze_regions(self, source, options, *, review=False, only=None):
@@ -680,7 +728,7 @@ class Documents:
                 if kind == "docx" and export.layout:
                     pages = self.layout_pages(source, options)
                 else:
-                    pages = self.analyze(source, options, tables=kind != "txt",
+                    pages = self.analyze(source, options, tables=kind != "txt", word_layout=kind == "docx",
                                          pictures=kind == "docx" and (export.include_images or export.word_mode != "editable"))
                 with_pages = inspection.inspect(pages)
                 try:

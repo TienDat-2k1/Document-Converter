@@ -73,6 +73,8 @@ class Table:
     verified: set[tuple[int, int]] = field(default_factory=set)
     warnings: dict[tuple[int, int], set[str]] = field(default_factory=dict)
     sparse: bool = False
+    word_styles: dict = field(default_factory=dict)
+    word_fills: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -97,6 +99,7 @@ class Page:
     region_index: int = 0
     ocr_source: bytes = field(default=b"", repr=False)
     ocr_dpi: int = 0
+    word_edits: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -124,6 +127,9 @@ class Options:
     regions: tuple[PageRegions, ...] = ()
     debug_directory: Path | None = None
     recover_tables: bool = True
+    stamp_mode: str = "auto"
+    stamp_regions: tuple[tuple[int, Box], ...] = ()
+    keep_stamps: bool = False
 
 
 @dataclass(frozen=True)
@@ -148,6 +154,7 @@ class ExportOptions:
     excel_mode: str = "original"
     quality_report: bool = False
     forensic: bool = False
+    word_source_margins: bool = False
 
 
 @dataclass(frozen=True)

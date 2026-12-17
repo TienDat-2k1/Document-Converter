@@ -23,8 +23,72 @@ from app.engines.layout import reading_lines
 from app.engines.pdf import render
 from app.engines.table import borderless_tables
 from app.services.documents import Documents
+from app.services.pipeline_debug import PipelineDebug
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_cell_ink_recovery_preserves_accents_and_excludes_rules():
+    source = Image.new("L", (70, 48), 255)
+    draw = ImageDraw.Draw(source)
+    draw.line((0, 0, 0, 47), fill=0, width=2)
+    draw.line((0, 47, 69, 47), fill=0, width=2)
+    draw.rectangle((5, 12, 11, 30), fill=15)
+    draw.rectangle((8, 34, 10, 36), fill=15)
+    clean = source.copy()
+    ImageDraw.Draw(clean).rectangle((0, 0, 6, 47), fill=255)
+    ImageDraw.Draw(clean).rectangle((0, 32, 69, 47), fill=255)
+
+    recovered = form_ocr._restore_cell_ink(source, clean)
+
+    assert recovered.getpixel((5, 17)) == 15
+    assert recovered.getpixel((8, 35)) == 15
+    assert recovered.getpixel((0, 17)) == recovered.getpixel((30, 47)) == 255
+    assert form_ocr._restore_cell_ink(source, source) is None
+
+
+@pytest.mark.skipif(not (ROOT / "models/engine/tesseract.exe").is_file(), reason="Requires local Tesseract CLI")
+def test_retries_cell_with_deleted_vietnamese_glyph_without_changing_grid(tmp_path):
+    font_path = Path("C:/Windows/Fonts/arial.ttf")
+    if not font_path.is_file():
+        pytest.skip("Requires a local Vietnamese-capable test font")
+    font = ImageFont.truetype(str(font_path), 36)
+    grid = FormGrid([5, 305, 560], [5, 65, 125])
+    source = Image.new("L", (565, 130), 255)
+    draw = ImageDraw.Draw(source)
+    for x in grid.columns:
+        draw.line((x, 5, x, 125), fill=0)
+    for y in grid.rows:
+        draw.line((5, y, 560, y), fill=0)
+    for point, value in (((20, 10), "Họ tên"), ((320, 10), "Ghi chú"),
+                         ((20, 70), "Đặng Văn Mẫu"), ((320, 70), "Giữ nguyên")):
+        draw.text(point, value, font=font, fill=0)
+    rules = tuple(np.zeros((130, 565), np.uint8) for _ in range(2))
+    for y in grid.rows:
+        rules[0][y, 5:561] = 255
+    for x in grid.columns:
+        rules[1][5:126, x] = 255
+    damaged = np.asarray(source).copy()
+    damaged[(rules[0] | rules[1]) != 0] = 255
+    damaged[65:125, 18:32] = 255
+    clean = Image.fromarray(damaged)
+    engine = service(ROOT).ocr
+    debug = PipelineDebug(tmp_path, 1)
+    before = form_ocr.recognize_cells(engine, clean, grid, rules, Options(), 300, lambda: None)
+    after = form_ocr.recognize_cells(engine, clean, grid, rules, Options(), 300, lambda: None, debug,
+                                     aligned_source=source)
+
+    assert before.rows[1][0] != "Đặng Văn Mẫu"
+    assert after.rows[1][0] == "Đặng Văn Mẫu"
+    assert after.rows[0] == before.rows[0]
+    assert after.rows[1][1] == before.rows[1][1] == "Giữ nguyên"
+    assert (after.cells, after.merges) == (before.cells, before.merges)
+    variants = debug.path / "cell-variants" / "restored"
+    assert [item.name for item in variants.glob("*.png")] == ["r0002-c001.png"]
+    trace = json.loads((debug.path / "05-cell-ocr.json").read_text(encoding="utf-8"))
+    assert trace[2]["passes"]["restored"]
+    assert trace[2]["passes"]["local_1"]
+    assert not trace[3]["passes"]["local_1"]
 
 
 @pytest.fixture

@@ -29,11 +29,18 @@ class PipelineDebug:
             Image.fromarray(np.maximum(horizontal, vertical)).save(self.path / "03-rules.png")
         clean.save(self.path / "04-ocr-input.png")
 
-    def readings(self, cells, crops, readings):
+    def readings(self, cells, crops, readings, *, variants=None):
         folder = self.path / "cells"
         folder.mkdir(exist_ok=True)
         for (r, c), image in crops:
             image.save(folder / f"r{r + 1:04}-c{c + 1:03}.png")
+        for name, images in (variants or {}).items():
+            if not images:
+                continue
+            variant = self.path / "cell-variants" / name
+            variant.mkdir(parents=True, exist_ok=True)
+            for (r, c), image in images.items():
+                image.save(variant / f"r{r + 1:04}-c{c + 1:03}.png")
         self.cell_boxes = []
         for (r, c), (x, y, x1, y1) in cells.items():
             inset = 1 if min(x1 - x, y1 - y) > 8 else 0

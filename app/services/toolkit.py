@@ -1,108 +1,172 @@
-"""PDF toolkit jobs. Redaction publishes a fresh document made of verified pixels."""
-from contextlib import ExitStack
-from os import environ
+"""Verified, cancellable PDF exports. Only the publisher writes final filenames."""
 from pathlib import Path
 from threading import Event
 
 import pymupdf as pdf
 from PIL import Image, ImageDraw
 
-from app.core.models import Box, DocumentError, Progress, page_numbers
+from app.core.models import Box, DocumentError, Progress
 from app.engines.image import png
 from app.engines.pdf import open_pdf, render
+from app.engines.pdf_edits import alter_pages, clear_metadata, set_security
+from app.engines.pdf_inspection import write_utility
 from app.services.documents import Output, check_stop
+from app.services.pdf_plan import OPERATIONS, ToolkitOptions, page_groups, page_order
+
+
+def validate_sources(operation, sources, settings):
+    if operation not in OPERATIONS:
+        raise DocumentError("Unknown PDF operation.")
+    if not sources:
+        raise DocumentError("Add a source file.")
+    if operation == "compare" and len(sources) != 2:
+        raise DocumentError("Choose two PDFs to compare.")
+    if operation not in {"merge", "compare", "organize"} and len(sources) != 1:
+        raise DocumentError("Select exactly one source PDF.")
+    if operation == "organize" and any(p.source and p.source not in sources for p in settings.order):
+        raise DocumentError("Missing organizer source.")
 
 
 def toolkit(operation: str, sources: list[Path], directory: Path, selection: str, password: str,
-            region: Box | None, angle: int, label: str, stop: Event, progress: Progress) -> list[Path]:
-    if operation != "merge" and len(sources) != 1:
-        raise DocumentError("Select exactly one source PDF.")
-    if operation in {"redact", "crop"} and region is None:
+            region: Box | None, angle: int, label: str, stop: Event, progress: Progress,
+            *, settings: ToolkitOptions | None = None) -> list[Path]:
+    settings = settings or ToolkitOptions(size=30 if operation == "watermark" else 10)
+    validate_sources(operation, sources, settings)
+    check_stop(stop)
+    if operation in {"redact", "crop"} and (not region or not
+            (0 <= region[0] < region[2] <= 1 and 0 <= region[1] < region[3] <= 1)):
         raise DocumentError("Select a region on the preview first.")
-    output = Output(directory, sum(source.stat().st_size for source in sources) * 2)
-    with ExitStack() as stack:
-        stage = stack.enter_context(output.staging())
-        documents = [stack.enter_context(open_pdf(path, password)) for path in sources]
-        first = documents[0]
-        indices = page_numbers(selection, len(first), repeated=operation == "reorder")
-        stem = sources[0].stem
-        target = stage / f"{stem}-{operation}.pdf"
-        expected = {}
-        if operation == "split":
-            for done, index in enumerate(indices, 1):
-                check_stop(stop)
-                with pdf.open() as result:
-                    result.insert_pdf(first, from_page=index, to_page=index, links=False, annots=False)
-                    path = stage / f"{stem}-{index + 1:04d}.pdf"
-                    result.save(path, garbage=4, deflate=True)
-                    expected[path] = 1
-                progress(done, len(indices))
-        elif operation == "redact":
-            _redact(first, target, set(indices), region, stop, progress)
-            expected[target] = len(first)
+    output = Output(directory, sum(p.stat().st_size for p in sources) * 2)
+    with output.staging() as stage:
+        if operation in {"info", "compare", "text", "images"}:
+            write_utility(operation, sources, stage, password, selection, settings, stop, progress)
         else:
-            with pdf.open() as result:
-                if operation == "merge":
-                    for done, document in enumerate(documents, 1):
-                        check_stop(stop)
-                        result.insert_pdf(document)
-                        progress(done, len(documents))
-                else:
-                    order = indices if operation in {"extract", "reorder"} else list(range(len(first)))
-                    chosen = set(indices)
-                    if operation == "delete":
-                        order = [index for index in order if index not in chosen]
-                    if not order:
-                        raise DocumentError("The result must have at least one page.")
-                    result.insert_pdf(first)
-                    result.select(order)
-                    font = _export_font(label) if operation == "watermark" else None
-                    for done, index in enumerate(order, 1):
-                        check_stop(stop)
-                        if index in chosen:
-                            _alter(result[done - 1], operation, angle, region, label, done, font)
-                        progress(done, len(order))
-                result.save(target, garbage=4, deflate=True, use_objstms=1, clean=operation == "compress")
-                expected[target] = result.page_count
-        for path, count in expected.items():
-            check_stop(stop)
-            with open_pdf(path) as verified:
-                if verified.page_count != count:
-                    raise DocumentError("The generated PDF failed page count verification.")
+            _write_pdf(operation, sources, stage, selection, password, region, angle, label, settings, stop, progress)
         return output.publish(stage, stop)
 
 
-def _export_font(label: str) -> pdf.Font:
-    if not label.strip():
-        raise DocumentError("Enter watermark text.")
-    fontfile = Path(environ.get("WINDIR", "C:/Windows")) / "Fonts" / "segoeui.ttf"
-    if fontfile.is_file():
-        return pdf.Font(fontfile=str(fontfile))
-    if label.isascii():
-        return pdf.Font("helv")
-    raise DocumentError("The Segoe UI font is required for this watermark text.")
+def _write_pdf(op, sources, stage, selection, password, region, angle, label, settings, stop, progress):
+    stem = sources[0].stem
+    target = stage / f"{stem}-{op}.pdf"
+    expected = {}
+    with open_pdf(sources[0], password) as first:
+        groups = page_groups(op, selection, len(first), settings)
+        indices = groups[0]
+        save = dict(garbage=3, deflate=True, use_objstms=1)
+        if op == "split":
+            bookmarks = first.get_toc()
+            for done, group in enumerate(groups, 1):
+                check_stop(stop)
+                name = f"{stem}-{group[0]+1:04d}" if settings.split == "pages" else f"{stem}-part-{done:04d}"
+                path = stage / (name + ".pdf")
+                with pdf.open() as result:
+                    # Copy a contiguous span in one call to retain its internal links.
+                    if group[-1] - group[0] + 1 == len(group) and group == sorted(group):
+                        result.insert_pdf(first, from_page=group[0], to_page=group[-1])
+                        toc = []
+                        for level, title, number in bookmarks:
+                            if group[0] < number <= group[-1] + 1:
+                                toc.append([min(level, toc[-1][0]+1 if toc else 1), title, number-group[0]])
+                        if toc:
+                            result.set_toc(toc)
+                        result.set_metadata(first.metadata)
+                        result.save(path, **save)
+                    else:
+                        with open_pdf(sources[0], password) as subset:
+                            subset.select(group)
+                            subset.save(path, **save)
+                expected[path] = len(group)
+                progress(done, len(groups))
+        elif op == "redact":
+            _redact(first, target, set(indices), region, stop, progress)
+            expected[target] = len(first)
+        else:
+            if op in {"merge", "organize", "extract", "reorder", "reverse", "delete"}:
+                _assemble(first, sources, password, op, groups, settings, stop, progress)
+            elif op == "protect":
+                save["use_objstms"] = 0
+                save.update(set_security(settings))
+            elif op == "unlock":
+                if first.xref_get_key(-1, "Encrypt")[0] == "null" or not password or not first.authenticate(password):
+                    raise DocumentError("Supply a valid password for an encrypted PDF.")
+            elif op == "metadata":
+                clear_metadata(first, settings.metadata)
+            elif op == "compress":
+                presets = {"high": None, "balanced": (225, 150, 80), "small": (144, 96, 55)}
+                if settings.quality not in presets:
+                    raise DocumentError("Unknown compression profile.")
+                if preset := presets[settings.quality]:
+                    first.rewrite_images(*preset, bitonal=False)
+                save["garbage"] = 4
+            elif op in {"blanks", "duplicates"}:
+                raise DocumentError("Review the proposed pages before deletion.")
+            else:
+                alter_pages(first, op, indices, region, angle, label, settings, stop, progress)
+            check_stop(stop)
+            first.save(target, **save)
+            if (op == "compress" and target.stat().st_size >= sources[0].stat().st_size and
+                    first.xref_get_key(-1, "Encrypt")[0] == "null" and not first.is_repaired):
+                # An already optimized file can grow after re-encoding. Keep its original bytes.
+                with sources[0].open("rb") as original, target.open("wb") as result:
+                    while chunk := original.read(1024 * 1024):
+                        check_stop(stop)
+                        result.write(chunk)
+            expected[target] = len(first)
+    for path, count in expected.items():
+        check_stop(stop)
+        with open_pdf(path, settings.user_password if op == "protect" else "") as verified:
+            if verified.page_count != count or (op == "protect" and not verified.needs_pass):
+                raise DocumentError("The generated PDF failed verification.")
+            if op == "protect":
+                mask = pdf.PDF_PERM_COPY | pdf.PDF_PERM_MODIFY | pdf.PDF_PERM_PRINT
+                if (verified.permissions & mask) != (save["permissions"] & mask):
+                    raise DocumentError("The generated PDF failed permission verification.")
+    progress(len(expected), len(expected))
 
 
-def _alter(page, operation, angle, region, label, index, font):
-    if operation == "rotate":
-        page.set_rotation((page.rotation + angle) % 360)
-    if operation in {"crop", "number", "watermark"}:
-        page.remove_rotation()
-    if operation == "crop":
-        current = page.cropbox
-        x0, y0, x1, y1 = region
-        page.set_cropbox(pdf.Rect(current.x0 + x0 * current.width, current.y0 + y0 * current.height,
-                                 current.x0 + x1 * current.width, current.y0 + y1 * current.height))
-    elif operation == "number":
-        page.insert_text((page.rect.width / 2, page.rect.height - 18), str(index), fontsize=10)
-    elif operation == "watermark":
-        measure = font.text_length(label, fontsize=30)
-        size = min(30, max(1, (page.rect.width - 24) * 30 / measure))
-        writer = pdf.TextWriter(page.rect)
-        writer.append(((page.rect.width - font.text_length(label, fontsize=size)) / 2, page.rect.height / 2),
-                      label, font=font, fontsize=size)
-        writer.write_text(page, color=(.4, .4, .4), opacity=.25)
-
+def _assemble(doc, sources, password, op, groups, settings, stop, progress):
+    offsets, counts = {sources[0]: 0}, {sources[0]: len(doc)}
+    toc = doc.get_toc(False)
+    # For a merge each occurrence is appended, even when callers repeat a file.
+    for n, path in enumerate(sources[1:], 1):
+        if op == "organize" and path in offsets:
+            continue
+        check_stop(stop)
+        with open_pdf(path, password) as extra:
+            offset = len(doc)
+            offsets[path], counts[path] = offset, len(extra)
+            doc.insert_pdf(extra)
+            for level, title, number, dest in extra.get_toc(False):
+                if dest.get("kind") == pdf.LINK_GOTO and number > 0:
+                    number += offset
+                    dest["page"] = number - 1
+                toc.append([level, title, number, dest])
+        progress(n, len(sources))
+    if len(sources) > 1 and toc:
+        doc.set_toc(toc)
+    if op == "merge":
+        return
+    order = page_order(op, sources, counts, groups, settings)
+    used, pages = set(), []
+    for n, ref in enumerate(order, 1):
+        check_stop(stop)
+        if ref.source is None:
+            index = len(doc)
+            doc.new_page(width=595, height=842)
+        else:
+            index = offsets[ref.source] + ref.index
+            if index in used:
+                doc.fullcopy_page(index)
+                index = len(doc) - 1
+        used.add(index)
+        pages.append(index)
+        progress(n, len(order))
+    if pages != list(range(len(doc))):
+        doc.select(pages)
+    for i, ref in enumerate(order):
+        if ref.rotation:
+            page = doc[i]
+            page.set_rotation((page.rotation + ref.rotation) % 360)
 
 def _redaction_box(region: Box, width: int, height: int):
     from math import ceil, floor

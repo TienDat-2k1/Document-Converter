@@ -42,6 +42,7 @@ def word(path: Path, pages: Iterable[Page], options: ExportOptions) -> None:
         "right": WD_ALIGN_PARAGRAPH.RIGHT, "justify": WD_ALIGN_PARAGRAPH.JUSTIFY,
     }[options.alignment]
     previous = previous_number = None
+    last_table = None
     for page in pages:
         size = PAPER.get(options.paper, page.size)
         if options.paper != "original" and page.size[0] > page.size[1]:
@@ -50,12 +51,14 @@ def word(path: Path, pages: Iterable[Page], options: ExportOptions) -> None:
         margins = min(options.margin, min(width, height) / 144 - .2)
         fidelity = options.word_mode == "fidelity"
         styled = options.word_mode in {"hybrid", "fidelity"}
+        positioned = (styled or page.word_edits) and not options.layout and page.region is None and (
+            page.tables or page.word_edits or options.word_mode == "hybrid")
         new_layout_page = False
         if previous is None:
             section = doc.sections[0]
         elif page.region is not None and page.number == previous_number:
             section = None
-        elif options.page_breaks and previous != size:
+        elif options.page_breaks and (previous != size or positioned):
             section = doc.add_section()
         elif options.page_breaks:
             if options.layout or fidelity:
@@ -70,6 +73,12 @@ def word(path: Path, pages: Iterable[Page], options: ExportOptions) -> None:
             section.page_width, section.page_height = Pt(width), Pt(height)
             section.left_margin = section.right_margin = section.top_margin = section.bottom_margin = Inches(margins)
         previous, previous_number = size, page.number
+        if positioned and options.page_breaks:
+            from app.exporters.word_layout import positioned_page, source_margins
+            if section is not None and options.word_source_margins and options.paper == "original":
+                source_margins(section, page)
+            positioned_page(doc, page, options, width, height)
+            continue
         usable = max(24, width - 144 * margins)
         if options.layout and page.image:
             with Image.open(BytesIO(page.image)) as image:
@@ -97,7 +106,7 @@ def word(path: Path, pages: Iterable[Page], options: ExportOptions) -> None:
         previous_bottom = None
         left_edge = min((box[0] for box in page.text_boxes if box), default=0)
         point_x, point_y = (page.size[i] / max(1, page.coordinate_size[i]) for i in range(2))
-        for _, kind, content in sorted(elements, key=lambda element: element[:2]):
+        for ordinal, (_, kind, content) in enumerate(sorted(elements, key=lambda element: element[:2])):
             if kind == 0:
                 line, box, runs = content
                 paragraph = doc.add_paragraph()
@@ -132,11 +141,32 @@ def word(path: Path, pages: Iterable[Page], options: ExportOptions) -> None:
                     start_page = False
                 for row_index, row in enumerate(content.rows):
                     for column, value in enumerate(row):
-                        table.cell(row_index, column).text = value
-                if styled or page.source_kind == "scan":
+                        table.cell(row_index, column).text = unicodedata.normalize("NFC", value)
+                if content.cells:
                     _word_table_widths(table, content, usable)
+                from app.exporters.word_layout import xml
+                for r, row in enumerate(table.rows):
+                    props = row._tr.get_or_add_trPr()
+                    props.append(xml("cantSplit"))
+                    if r == 0 and options.repeat_header and usable_header(content):
+                        props.append(xml("tblHeader"))
                 for r0, c0, r1, c1 in safe_merges(content):
                     table.cell(r0, c0).merge(table.cell(r1, c1))
+                from app.exporters.verification import verify_word_grid
+                verify_word_grid(table,content)
+                header = _signature(content)
+                if (not options.page_breaks and ordinal == 0 and page.region is None and header and
+                        last_table is not None and last_table[0] == page.number-1 and last_table[1] == header and
+                        table._tbl.getprevious() is last_table[2]._tbl and len(table.columns) == len(last_table[2].columns)
+                        and all(abs(a.width.pt-b.width.pt) < max(2, .04*a.width.pt)
+                                for a,b in zip(table.columns,last_table[2].columns))
+                        and not any(top == 0 and bottom > 0 for top, _, bottom, _ in content.merges)):
+                    combined = last_table[2]
+                    for row in table.rows[1:]:
+                        combined._tbl.append(row._tr)
+                    table._tbl.getparent().remove(table._tbl)
+                    table = combined
+                last_table = page.number, header, table
             else:
                 box, data = content
                 paragraph = doc.add_paragraph()
@@ -169,8 +199,16 @@ def _word_table_widths(target, source, usable):
     if sum(widths) <= 0:
         return
     target.autofit = False
+    target._tbl.tblPr.find(qn("w:tblW")).set(qn("w:type"), "dxa")
+    target._tbl.tblPr.find(qn("w:tblW")).set(qn("w:w"), str(round(usable*20)))
+    cumulative = 0
+    previous_end = 0
+    total = sum(widths)
     for column, width in enumerate(widths):
-        size = Pt(usable * width / sum(widths))
+        cumulative += width
+        end = round(usable * 20 * cumulative / total)
+        size = Pt((end - previous_end)/20)
+        previous_end = end
         target.columns[column].width = size
         for cell in target.columns[column].cells:
             cell.width = size
